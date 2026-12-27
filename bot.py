@@ -2,11 +2,14 @@ import os
 import random
 import subprocess
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import edge_tts
 import requests
 from groq import Groq
 from telegram import Update
-from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes
+from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
@@ -15,7 +18,17 @@ VOICE = os.environ.get("TTS_VOICE", "hi-IN-MadhurNeural")
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 
-HORROR_HINTS = ("bhoot", "gaon", "raat", "chudail", "kuaan", "jangal", "horror", "dar", "saya")
+HORROR_HINTS = (
+    "bhoot",
+    "gaon",
+    "raat",
+    "chudail",
+    "kuaan",
+    "jangal",
+    "horror",
+    "dar",
+    "saya",
+)
 
 
 def make_script_and_query(user_text: str) -> tuple[str, str]:
@@ -38,7 +51,9 @@ def make_script_and_query(user_text: str) -> tuple[str, str]:
     script = (script_resp.choices[0].message.content or user_text).strip()
 
     if any(w in lower for w in HORROR_HINTS):
-        query = random.choice(["dark forest fog", "night lantern", "abandoned road", "misty trees"])
+        query = random.choice(
+            ["dark forest fog", "night lantern", "abandoned road", "misty trees"]
+        )
     else:
         q_resp = groq_client.chat.completions.create(
             model="llama-3.3-70b-versatile",
@@ -59,7 +74,9 @@ def make_script_and_query(user_text: str) -> tuple[str, str]:
 def fetch_pixabay_video(query: str, out_path: str) -> bool:
     url = "https://pixabay.com/api/videos/"
     for q in (query, "dark forest fog", "night"):
-        r = requests.get(url, params={"key": PIXABAY_API_KEY, "q": q, "per_page": 10}, timeout=20)
+        r = requests.get(
+            url, params={"key": PIXABAY_API_KEY, "q": q, "per_page": 10}, timeout=20
+        )
         if not r.ok:
             continue
         hits = r.json().get("hits", [])
@@ -107,15 +124,33 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         subprocess.run(
             [
-                "ffmpeg", "-y",
-                "-stream_loop", "-1", "-i", bg_path,
-                "-i", audio_path,
-                "-vf", vf,
-                "-map", "0:v:0", "-map", "1:a:0",
+                "ffmpeg",
+                "-y",
+                "-stream_loop",
+                "-1",
+                "-i",
+                bg_path,
+                "-i",
+                audio_path,
+                "-vf",
+                vf,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
                 "-shortest",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "128k",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
                 out_path,
             ],
             check=True,
@@ -126,7 +161,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.delete()
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
 def main():
+    start_health_server()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.run_polling()
