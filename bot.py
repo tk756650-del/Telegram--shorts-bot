@@ -1,5 +1,6 @@
 import asyncio
 import http.server
+import json
 import os
 import random
 import shutil
@@ -11,24 +12,21 @@ from pathlib import Path
 
 import edge_tts
 import requests
-from groq import Groq
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-GROQ_API_KEY = os.environ["GROQ_API_KEY"].strip()
-PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"].strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant").strip()
-TTS_VOICE = os.getenv("TTS_VOICE", "en-US-ChristopherNeural").strip()
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
+TTS_VOICE = os.getenv("TTS_VOICE", "en-US-GuyNeural")
 PORT = int(os.getenv("PORT", "10000"))
 
-groq_client = Groq(api_key=GROQ_API_KEY)
-
-MODEL_FALLBACKS = [
-    GROQ_MODEL,
-    "llama-3.1-8b-instant",
+GEMINI_MODELS = [
+    os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+    "gemini-2.5-flash-lite",
 ]
+
 HORROR_QUERIES = [
     "dark forest fog",
     "night lantern",
@@ -43,225 +41,269 @@ HORROR_QUERIES = [
 ]
 
 
+class HealthHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
 def start_health_server() -> None:
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"OK")
-
-        def log_message(self, format, *args):
-            return
-
-    def run():
-        with socketserver.TCPServer(("0.0.0.0", PORT), Handler) as httpd:
-            httpd.serve_forever()
-
-    threading.Thread(target=run, daemon=True).start()
+    server = socketserver.TCPServer(("0.0.0.0", PORT), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
 
-def make_script_and_query(user_text: str) -> tuple[str, str, str]:
-    lower = user_text.lower()
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "Convert the user's idea into a 25-second horror short narration. "
-                "Start with a strong hook and short punchy sentences. "
-                "Return only the narration text without titles or stage directions."
-            ),
-        },
-        {"role": "user", "content": user_text},
-    ]
-
-    last_err = None
-    used_model = GROQ_MODEL
-    resp = None
-    seen = set()
-    for m in MODEL_FALLBACKS:
-        m = m.strip()
-        if not m or m in seen:
-            continue
-        seen.add(m)
-        try:
-            resp = groq_client.chat.completions.create(
-                model=m,
-                messages=messages,
-                max_tokens=220,
-                temperature=0.8,
-            )
-            used_model = m
-            break
-        except Exception as exc:
-            last_err = exc
-
-    if resp is None:
-        raise RuntimeError(f"Groq model call failed: {last_err}")
-
-    script = (resp.choices[0].message.content or "").strip()
-    if not script:
-        script = f"Something moved in the dark when {user_text.strip()} began. Do not look behind you."
-
-    query = random.choice(HORROR_QUERIES)
-    if any(word in lower for word in ("mirror", "room", "house", "bed")):
-        query = "dark bedroom shadow"
-    elif any(word in lower for word in ("road", "car", "highway", "night")):
-        query = "night highway fog"
-    return script, query, used_model
+def _extract_json_object(text: str) -> dict:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1:
+        cleaned = cleaned[start : end + 1]
+    return json.loads(cleaned)
 
 
-def fetch_pixabay_video(query: str, out_path: Path) -> None:
-    params = {
-        "key": PIXABAY_API_KEY,
-        "q": query,
-        "per_page": 10,
-        "safesearch": "true",
+def make_script_and_query(topic: str) -> tuple[str, str]:
+    prompt = (
+        "Write a short, punchy 35-45 second vertical horror video narration script "
+        f"for the topic: {topic!r}. Also provide a 2-4 word English stock video search query.\n"
+        'Return ONLY valid JSON in this exact format: {"script": "...", "query": "..."}'
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.75},
     }
-    res = requests.get("https://pixabay.com/api/videos/", params=params, timeout=30)
-    res.raise_for_status()
-    hits = res.json().get("hits") or []
-    if not hits:
-        res = requests.get(
-            "https://pixabay.com/api/videos/",
-            params={"key": PIXABAY_API_KEY, "q": "dark fog", "per_page": 10},
-            timeout=30,
+    errors = []
+    for model in GEMINI_MODELS:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            f"?key={GEMINI_API_KEY}"
         )
-        res.raise_for_status()
-        hits = res.json().get("hits") or []
-    if not hits:
-        raise RuntimeError("Pixabay se koi video nahi mila.")
-
-    video_url = None
-    for hit in hits:
-        videos = hit.get("videos") or {}
-        for quality in ("tiny", "small", "medium", "large"):
-            info = videos.get(quality) or {}
-            if info.get("url"):
-                video_url = info["url"]
-                break
-        if video_url:
-            break
-
-    if not video_url:
-        raise RuntimeError("Pixabay video URL nahi mila.")
-
-    with requests.get(video_url, stream=True, timeout=60) as dl:
-        dl.raise_for_status()
-        with open(out_path, "wb") as f:
-            for chunk in dl.iter_content(chunk_size=1024 * 256):
-                if chunk:
-                    f.write(chunk)
+        try:
+            resp = requests.post(url, json=payload, timeout=30)
+            if resp.status_code != 200:
+                errors.append(f"{model}: HTTP {resp.status_code} {resp.text[:160]}")
+                continue
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+            text = "".join(p.get("text", "") for p in parts).strip()
+            parsed = _extract_json_object(text)
+            script = str(parsed.get("script", "")).strip()
+            query = str(parsed.get("query", "")).strip() or random.choice(HORROR_QUERIES)
+            if script:
+                return script, query
+            errors.append(f"{model}: empty script")
+        except Exception as exc:
+            errors.append(f"{model}: {exc}")
+    raise RuntimeError("Gemini model call failed: " + " | ".join(errors))
 
 
-async def generate_voice(text: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text=text, voice=TTS_VOICE, rate="-8%")
-    await communicate.save(str(out_path))
+def fetch_pixabay_videos(query: str, out_dir: Path, count: int = 3) -> list[Path]:
+    queries = [query, random.choice(HORROR_QUERIES), "dark forest fog"]
+    videos = []
+    for q in queries:
+        try:
+            resp = requests.get(
+                "https://pixabay.com/api/videos/",
+                params={"key": PIXABAY_API_KEY, "q": q, "per_page": 10, "safesearch": "true"},
+                timeout=25,
+            )
+            if resp.status_code != 200:
+                continue
+            hits = resp.json().get("hits", [])
+            random.shuffle(hits)
+            for hit in hits:
+                v_files = hit.get("videos", {})
+                candidate = (
+                    v_files.get("medium", {}).get("url")
+                    or v_files.get("small", {}).get("url")
+                    or v_files.get("large", {}).get("url")
+                )
+                if not candidate:
+                    continue
+                idx = len(videos) + 1
+                dest = out_dir / f"clip_{idx}.mp4"
+                dl = requests.get(candidate, timeout=45)
+                if dl.status_code == 200 and dl.content:
+                    dest.write_bytes(dl.content)
+                    videos.append(dest)
+                if len(videos) >= count:
+                    return videos
+        except Exception:
+            continue
+    return videos
 
 
-def render_short(bg_video: Path, audio_file: Path, out_video: Path) -> None:
+async def generate_voice(script: str, audio_path: Path) -> None:
+    communicate = edge_tts.Communicate(script, voice=TTS_VOICE, rate="-8%")
+    await communicate.save(str(audio_path))
+
+
+def get_media_duration(path: Path) -> float:
     cmd = [
-        "ffmpeg",
-        "-y",
-        "-threads",
-        "1",
-        "-stream_loop",
-        "-1",
-        "-i",
-        str(bg_video),
-        "-i",
-        str(audio_file),
-        "-vf",
-        "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=brightness=-0.08:contrast=1.15",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "28",
-        "-maxrate",
-        "1500k",
-        "-bufsize",
-        "3000k",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-shortest",
-        "-movflags",
-        "+faststart",
-        str(out_video),
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-    if proc.returncode != 0:
-        raise RuntimeError(f"FFmpeg failed: {proc.stderr[-500:]}")
+    out = subprocess.check_output(cmd, text=True).strip()
+    return max(1.0, float(out))
+
+
+def build_short_video(clips: list[Path], audio_path: Path, output_path: Path, work_dir: Path) -> None:
+    duration = get_media_duration(audio_path)
+    normalized = []
+    if clips:
+        per_clip = max(3.0, duration / len(clips))
+        for i, clip in enumerate(clips):
+            norm = work_dir / f"norm_{i}.mp4"
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-stream_loop",
+                "-1",
+                "-i",
+                str(clip),
+                "-t",
+                f"{per_clip:.2f}",
+                "-vf",
+                "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,eq=brightness=-0.06:contrast=1.15",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "26",
+                "-pix_fmt",
+                "yuv420p",
+                str(norm),
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            normalized.append(norm)
+    else:
+        bg = work_dir / "bg.mp4"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x090a0f:s=1080x1920:r=30:d={duration:.2f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "26",
+            "-pix_fmt",
+            "yuv420p",
+            str(bg),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        normalized.append(bg)
+
+    concat_list = work_dir / "clips.txt"
+    concat_list.write_text("\n".join(f"file '{p.as_posix()}'" for p in normalized), encoding="utf-8")
+
+    merged_video = work_dir / "merged.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-t",
+            f"{duration:.2f}",
+            "-c:v",
+            "copy",
+            str(merged_video),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(merged_video),
+            "-i",
+            str(audio_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            str(output_path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.message:
-        await update.message.reply_text(
-            "Horror short idea ya prompt bhejo — main voice aur video bana kar dunga."
-        )
+    await update.message.reply_text(
+        "Horror Shorts bot ready hai. Koi bhi horror topic bhejein (jaise: Dark forest fog)."
+    )
 
 
-async def handle_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def handle_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
-
-    prompt = update.message.text.strip()
+    topic = update.message.text.strip()
     status_msg = await update.message.reply_text("Horror Short bana raha hoon...")
-    await update.message.chat.send_action(ChatAction.UPLOAD_VIDEO)
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_VIDEO)
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="horror_short_"))
+    temp_dir = Path(tempfile.mkdtemp(prefix="short_"))
     try:
-        script, query, used_model = await asyncio.to_thread(make_script_and_query, prompt)
-        audio_path = tmp_dir / "voice.mp3"
-        bg_path = tmp_dir / "bg.mp4"
-        out_path = tmp_dir / "short.mp4"
+        script, query = await asyncio.to_thread(make_script_and_query, topic)
+        audio_path = temp_dir / "voice.mp3"
+        await generate_voice(script, audio_path)
 
-        await asyncio.gather(
-            generate_voice(script, audio_path),
-            asyncio.to_thread(fetch_pixabay_video, query, bg_path),
-        )
-        await update.message.chat.send_action(ChatAction.UPLOAD_VIDEO)
-        await asyncio.to_thread(render_short, bg_path, audio_path, out_path)
+        clips = await asyncio.to_thread(fetch_pixabay_videos, query, temp_dir, 3)
+        output_path = temp_dir / "horror_short.mp4"
+        await asyncio.to_thread(build_short_video, clips, audio_path, output_path, temp_dir)
 
-        caption = f"{script[:820]}\n\nModel: {used_model}"
-        with open(out_path, "rb") as video_file:
-            await update.message.reply_video(
-                video=video_file,
-                caption=caption[:900],
-                supports_streaming=True,
-                read_timeout=180,
-                write_timeout=180,
-            )
-        if status_msg:
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
+        caption = f"Topic: {topic}\nQuery: {query}\n\n{script[:900]}"
+        with output_path.open("rb") as video_file:
+            await update.message.reply_video(video=video_file, caption=caption, supports_streaming=True)
+        await status_msg.delete()
     except Exception as exc:
-        await update.message.reply_text(f"Video banane mein error aaya: {exc}")
-        raise
+        await status_msg.edit_text(f"Error aaya: {str(exc)[:500]}")
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    print(f"Bot error: {context.error}", flush=True)
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def main() -> None:
     start_health_server()
-    app = (
-        ApplicationBuilder()
-        .token(TELEGRAM_BOT_TOKEN)
-        .read_timeout(60)
-        .write_timeout(180)
-        .build()
-    )
+    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt))
-    app.add_error_handler(error_handler)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_topic))
     app.run_polling(drop_pending_updates=True)
 
 
