@@ -22,11 +22,6 @@ PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-GuyNeural")
 PORT = int(os.getenv("PORT", "10000"))
 
-GEMINI_MODELS = [
-    os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-    "gemini-2.5-flash-lite",
-]
-
 HORROR_QUERIES = [
     "dark forest fog",
     "night lantern",
@@ -67,14 +62,18 @@ def _extract_json_object(text: str) -> dict:
     if start != -1 and end != -1:
         cleaned = cleaned[start : end + 1]
     return json.loads(cleaned)
-    def _get_gemini_models() -> list[str]:
+
+
+def _get_gemini_models() -> list[str]:
     env_models = [m.strip() for m in os.getenv("GEMINI_MODELS", "").split(",") if m.strip()]
     if env_models:
         return env_models
+
     single = os.getenv("GEMINI_MODEL", "").strip()
     models = []
     if single:
         models.append(single)
+
     try:
         resp = requests.get(
             f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
@@ -88,8 +87,16 @@ def _extract_json_object(text: str) -> dict:
                     short = name.removeprefix("models/")
                     if "flash" in short and short not in models:
                         models.append(short)
+            for item in resp.json().get("models", []):
+                methods = item.get("supportedGenerationMethods") or []
+                name = item.get("name", "")
+                if "generateContent" in methods and name.startswith("models/"):
+                    short = name.removeprefix("models/")
+                    if short not in models:
+                        models.append(short)
     except Exception:
         pass
+
     return models or ["gemini-2.0-flash", "gemini-1.5-flash"]
 
 
@@ -104,7 +111,7 @@ def make_script_and_query(topic: str) -> tuple[str, str]:
         "generationConfig": {"temperature": 0.75},
     }
     errors = []
-    for model in GEMINI_MODELS:
+    for model in _get_gemini_models():
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             f"?key={GEMINI_API_KEY}"
