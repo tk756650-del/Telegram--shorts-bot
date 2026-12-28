@@ -136,7 +136,7 @@ def make_script_and_query(topic: str) -> tuple[str, str]:
     raise RuntimeError("Gemini model call failed: " + " | ".join(errors))
 
 
-def fetch_pixabay_videos(query: str, out_dir: Path, count: int = 3) -> list[Path]:
+def fetch_pixabay_videos(query: str, out_dir: Path, count: int = 1) -> list[Path]:
     queries = [query, random.choice(HORROR_QUERIES), "dark forest fog"]
     videos = []
     for q in queries:
