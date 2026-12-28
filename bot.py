@@ -67,6 +67,30 @@ def _extract_json_object(text: str) -> dict:
     if start != -1 and end != -1:
         cleaned = cleaned[start : end + 1]
     return json.loads(cleaned)
+    def _get_gemini_models() -> list[str]:
+    env_models = [m.strip() for m in os.getenv("GEMINI_MODELS", "").split(",") if m.strip()]
+    if env_models:
+        return env_models
+    single = os.getenv("GEMINI_MODEL", "").strip()
+    models = []
+    if single:
+        models.append(single)
+    try:
+        resp = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            for item in resp.json().get("models", []):
+                methods = item.get("supportedGenerationMethods") or []
+                name = item.get("name", "")
+                if "generateContent" in methods and name.startswith("models/"):
+                    short = name.removeprefix("models/")
+                    if "flash" in short and short not in models:
+                        models.append(short)
+    except Exception:
+        pass
+    return models or ["gemini-2.0-flash", "gemini-1.5-flash"]
 
 
 def make_script_and_query(topic: str) -> tuple[str, str]:
