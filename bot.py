@@ -34,6 +34,11 @@ HORROR_QUERIES = [
     "abandoned hallway",
     "shadowy door",
     "moonlit trees",
+    "haunted house rain",
+    "empty subway night",
+    "candle flicker dark",
+    "creepy cemetery mist",
+    "old basement shadow",
 ]
 
 
