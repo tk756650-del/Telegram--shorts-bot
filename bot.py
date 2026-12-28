@@ -28,6 +28,7 @@ groq_client = Groq(api_key=GROQ_API_KEY)
 MODEL_FALLBACKS = [
     GROQ_MODEL,
     "llama-3.1-8b-instant",
+]
 HORROR_QUERIES = [
     "dark forest fog",
     "night lantern",
